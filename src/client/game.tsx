@@ -1,7 +1,15 @@
 import './index.css';
 
 import { showToast } from '@devvit/web/client';
-import { StrictMode, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import {
+  StrictMode,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FormEvent,
+} from 'react';
 import { createRoot } from 'react-dom/client';
 import type {
   CommunityBoardSummary,
@@ -16,8 +24,9 @@ import type {
   TileSpec,
 } from '../shared/api';
 import {
-  buildSpoilerFreeShareGrid,
+  applySolvedState,
   clicksToMatch,
+  computePercentileBeat,
   evaluateCircuit,
   formatRedditShareComment,
   generateDailyPuzzle,
@@ -25,6 +34,7 @@ import {
   getRecentDateKeys,
   getRotationalPeriod,
   getUtcDateKey,
+  replayAndVerifySolve,
 } from '../shared/puzzle';
 import { TileSvg } from './components/TileSvg';
 import { playCircuitSolved, playRelayChime, playRelayClick } from './sound';
@@ -40,11 +50,30 @@ function safeToast(msg: string, setBanner: (text: string) => void): void {
   }
 }
 
+function getUtcCountdown(): string {
+  const now = new Date();
+  const nextUtcMidnight = Date.UTC(
+    now.getUTCFullYear(),
+    now.getUTCMonth(),
+    now.getUTCDate() + 1,
+    0,
+    0,
+    0
+  );
+  const diffSec = Math.max(0, Math.floor((nextUtcMidnight - now.getTime()) / 1000));
+  const hh = String(Math.floor(diffSec / 3600)).padStart(2, '0');
+  const mm = String(Math.floor((diffSec % 3600) / 60)).padStart(2, '0');
+  const ss = String(diffSec % 60).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
 function createStandaloneInit(dateKey: string): InitGameResponse {
   const todayKey = getUtcDateKey();
   const puzzle = generateDailyPuzzle(dateKey);
+  const p = puzzle.par;
   return {
     username: 'u/demo_operator',
+    isGuest: false,
     subredditName: 'r/SwitchboardDaily',
     postId: 'preview-post',
     todayKey,
@@ -54,31 +83,38 @@ function createStandaloneInit(dateKey: string): InitGameResponse {
       puzzleNumber: puzzle.puzzleNumber,
       totalSolves: 42,
       parSolves: 19,
-      avgMoves: puzzle.par + 1.4,
+      avgMoves: Number((p + 1.4).toFixed(1)),
       hottestTileIndex: 12,
+      moveHistogram: {
+        [String(p)]: 19,
+        [String(p + 1)]: 11,
+        [String(p + 2)]: 7,
+        [String(p + 3)]: 3,
+        [String(p + 4)]: 2,
+      },
     },
     leaderboard: [
       {
         username: 'circuit_fox',
-        moves: puzzle.par,
+        moves: p,
         timeSec: 18,
-        par: puzzle.par,
+        par: p,
         medal: 'PAR',
         solvedAt: new Date().toISOString(),
       },
       {
         username: 'relay_runner',
-        moves: puzzle.par,
+        moves: p,
         timeSec: 27,
-        par: puzzle.par,
+        par: p,
         medal: 'PAR',
         solvedAt: new Date().toISOString(),
       },
       {
         username: 'copper_cat',
-        moves: puzzle.par + 1,
+        moves: p + 1,
         timeSec: 34,
-        par: puzzle.par,
+        par: p,
         medal: 'SILVER',
         solvedAt: new Date().toISOString(),
       },
@@ -110,9 +146,11 @@ function createStandaloneInit(dateKey: string): InitGameResponse {
 export const App = () => {
   const [tab, setTab] = useState<ViewTab>('play');
   const [isLiveReddit, setIsLiveReddit] = useState(true);
+  const [isGuest, setIsGuest] = useState(false);
+  const [subredditName, setSubredditName] = useState('r/SwitchboardDaily');
   const [loading, setLoading] = useState(true);
 
-  const [username, setUsername] = useState('operator');
+  const [username, setUsername] = useState('guest');
   const [todayKey, setTodayKey] = useState(() => getUtcDateKey());
   const [puzzle, setPuzzle] = useState<DailyPuzzle>(() => generateDailyPuzzle(getUtcDateKey()));
   const [tiles, setTiles] = useState<TileSpec[]>(() => puzzle.tiles.map((t) => ({ ...t })));
@@ -122,13 +160,15 @@ export const App = () => {
   const [history, setHistory] = useState<Array<{ idx: number; prevRot: number; prevAngle: number }>>(
     []
   );
-  const [tileClicks, setTileClicks] = useState<number[]>(() => Array.from({ length: 25 }, () => 0));
+  const [rotations, setRotations] = useState<number[]>([]);
 
   const [moves, setMoves] = useState(0);
   const [hintsUsed, setHintsUsed] = useState(0);
   const [hintIdx, setHintIdx] = useState<number | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [muted, setMuted] = useState(false);
+  const [utcCountdown, setUtcCountdown] = useState(() => getUtcCountdown());
+  const [victoryPop, setVictoryPop] = useState(false);
 
   const [stats, setStats] = useState<SubredditDayStats | null>(null);
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
@@ -155,21 +195,27 @@ export const App = () => {
   const prevRelaysRef = useRef<number>(0);
 
   const evaluation = useMemo(() => evaluateCircuit(tiles, puzzle.size), [tiles, puzzle.size]);
+  const lockedSolvedDaily = Boolean(!puzzle.customId && playerRecord?.solved);
 
-  const applyPuzzle = (nextPuzzle: DailyPuzzle) => {
+  const applyPuzzle = (nextPuzzle: DailyPuzzle, existingRecord: PlayerDailyRecord | null = null) => {
+    const startSolved = Boolean(!nextPuzzle.customId && existingRecord?.solved);
+    const nextTiles = startSolved
+      ? applySolvedState(nextPuzzle)
+      : nextPuzzle.tiles.map((t) => ({ ...t }));
     setPuzzle(nextPuzzle);
-    setTiles(nextPuzzle.tiles.map((t) => ({ ...t })));
-    setVisualAngles(nextPuzzle.tiles.map((t) => t.rotation * 90));
+    setTiles(nextTiles);
+    setVisualAngles(nextTiles.map((t) => t.rotation * 90));
     setHistory([]);
-    setTileClicks(Array.from({ length: nextPuzzle.size * nextPuzzle.size }, () => 0));
-    setMoves(0);
-    setHintsUsed(0);
+    setRotations([]);
+    setMoves(startSolved && existingRecord ? existingRecord.moves : 0);
+    setHintsUsed(startSolved && existingRecord ? existingRecord.hintsUsed : 0);
     setHintIdx(null);
-    setElapsedSec(0);
-    setSolvedBannerOpen(false);
-    setSharedNow(false);
-    submittedBoardKeyRef.current = null;
-    prevRelaysRef.current = evaluateCircuit(nextPuzzle.tiles, nextPuzzle.size).relaysEnergized;
+    setElapsedSec(startSolved && existingRecord ? existingRecord.timeSec : 0);
+    setSolvedBannerOpen(startSolved);
+    setSharedNow(Boolean(existingRecord?.sharedToComments));
+    setVictoryPop(false);
+    submittedBoardKeyRef.current = startSolved ? nextPuzzle.dateKey : null;
+    prevRelaysRef.current = evaluateCircuit(nextTiles, nextPuzzle.size).relaysEnergized;
   };
 
   const [requestedDate, setRequestedDate] = useState<string | undefined>(undefined);
@@ -183,6 +229,11 @@ export const App = () => {
   };
 
   useEffect(() => {
+    const id = window.setInterval(() => setUtcCountdown(getUtcCountdown()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  useEffect(() => {
     let active = true;
     const run = async () => {
       try {
@@ -192,6 +243,8 @@ export const App = () => {
         const data: InitGameResponse = await res.json();
         if (!active) return;
         setIsLiveReddit(true);
+        setIsGuest(data.isGuest);
+        setSubredditName(data.subredditName);
         setUsername(data.username);
         setTodayKey(data.todayKey);
         setStats(data.stats);
@@ -202,11 +255,13 @@ export const App = () => {
         setTotalSolved(data.totalSolved);
         setRecentArchiveKeys(data.recentArchiveKeys);
         setCommunityBoards(data.communityBoards);
-        applyPuzzle(data.puzzle);
+        applyPuzzle(data.puzzle, data.playerRecord);
       } catch {
         if (!active) return;
         const fallback = createStandaloneInit(requestedDate ?? getUtcDateKey());
         setIsLiveReddit(false);
+        setIsGuest(false);
+        setSubredditName(fallback.subredditName);
         setUsername(fallback.username);
         setTodayKey(fallback.todayKey);
         setStats(fallback.stats);
@@ -217,7 +272,7 @@ export const App = () => {
         setTotalSolved(fallback.totalSolved);
         setRecentArchiveKeys(fallback.recentArchiveKeys);
         setCommunityBoards((prev) => (prev.length > 0 ? prev : fallback.communityBoards));
-        applyPuzzle(fallback.puzzle);
+        applyPuzzle(fallback.puzzle, null);
       } finally {
         if (active) setLoading(false);
       }
@@ -230,40 +285,72 @@ export const App = () => {
 
   // Elapsed timer while unsolved on play tab
   useEffect(() => {
-    if (loading || evaluation.solved || tab !== 'play') return;
+    if (loading || evaluation.solved || lockedSolvedDaily || tab !== 'play') return;
     const id = window.setInterval(() => {
       setElapsedSec((prev) => prev + 1);
     }, 1000);
     return () => window.clearInterval(id);
-  }, [loading, evaluation.solved, tab]);
+  }, [loading, evaluation.solved, lockedSolvedDaily, tab]);
 
-  // Trigger audio chime on relay energize & persist solve on completion
+  // Trigger audio chime + haptic pulse on relay energize & persist verified solve
   useEffect(() => {
     if (loading) return;
     if (evaluation.relaysEnergized > prevRelaysRef.current && !evaluation.solved) {
       playRelayChime(muted);
+      try {
+        navigator.vibrate?.(12);
+      } catch {
+        // Vibration API unsupported
+      }
     }
     prevRelaysRef.current = evaluation.relaysEnergized;
 
     const boardUid = puzzle.customId ?? puzzle.dateKey;
-    if (evaluation.solved && moves > 0 && submittedBoardKeyRef.current !== boardUid) {
+    if (
+      evaluation.solved &&
+      rotations.length > 0 &&
+      submittedBoardKeyRef.current !== boardUid
+    ) {
       submittedBoardKeyRef.current = boardUid;
       playCircuitSolved(muted);
+      setVictoryPop(true);
       setSolvedBannerOpen(true);
+      try {
+        navigator.vibrate?.([14, 40, 22]);
+      } catch {
+        // Vibration API unsupported
+      }
 
       const submitSolve = async () => {
+        const localReplay = replayAndVerifySolve(puzzle, rotations);
         if (!isLiveReddit) {
-          const medal = getMedalForMoves(moves, puzzle.par);
+          const verifiedMoves = Math.max(1, localReplay.moves);
+          const medal = getMedalForMoves(verifiedMoves, puzzle.par, hintsUsed);
+          const nextHist = { ...(stats?.moveHistogram ?? {}) };
+          nextHist[String(verifiedMoves)] = (nextHist[String(verifiedMoves)] ?? 0) + 1;
+          const pct = computePercentileBeat(nextHist, verifiedMoves);
           const localRec: PlayerDailyRecord = {
             dateKey: puzzle.dateKey,
             solved: true,
-            moves,
+            moves: verifiedMoves,
             timeSec: Math.max(1, elapsedSec),
             hintsUsed,
             medal,
             sharedToComments: false,
+            efficiencySparkline: localReplay.efficiencySparkline,
+            percentileBeat: pct,
           };
           setPlayerRecord(localRec);
+          setStats((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  totalSolves: prev.totalSolves + 1,
+                  parSolves: prev.parSolves + (medal === 'PAR' ? 1 : 0),
+                  moveHistogram: nextHist,
+                }
+              : prev
+          );
           setStreak((s) => (puzzle.customId ? s : Math.max(1, s + 1)));
           setTotalSolved((t) => t + 1);
           setLeaderboard((prev) => {
@@ -271,7 +358,7 @@ export const App = () => {
               ...prev.filter((x) => x.username !== username),
               {
                 username,
-                moves,
+                moves: verifiedMoves,
                 timeSec: Math.max(1, elapsedSec),
                 par: puzzle.par,
                 medal,
@@ -290,23 +377,24 @@ export const App = () => {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               dateKey: puzzle.dateKey,
-              puzzleNumber: puzzle.puzzleNumber,
-              moves,
+              rotations,
               timeSec: Math.max(1, elapsedSec),
               hintsUsed,
-              par: puzzle.par,
-              rotatedTileCounts: tileClicks,
               customId: puzzle.customId,
             }),
           });
           if (!res.ok) return;
           const data: SubmitSolveResponse = await res.json();
           setPlayerRecord(data.record);
+          setMoves(data.record.moves);
           setStreak(data.streak);
           setBestStreak(data.bestStreak);
           setTotalSolved(data.totalSolved);
           setStats(data.stats);
           setLeaderboard(data.leaderboard);
+          if (data.alreadySolved) {
+            setStatusBanner('Official daily attempt already logged — showing verified result.');
+          }
         } catch {
           // Offline tolerance
         }
@@ -317,18 +405,18 @@ export const App = () => {
     evaluation.relaysEnergized,
     evaluation.solved,
     loading,
-    moves,
+    rotations,
     muted,
     elapsedSec,
     hintsUsed,
     isLiveReddit,
     puzzle,
-    tileClicks,
+    stats?.moveHistogram,
     username,
   ]);
 
   const handleRotateTile = (idx: number) => {
-    if (evaluation.solved) return;
+    if (evaluation.solved || lockedSolvedDaily) return;
     const tile = tiles[idx];
     if (!tile || tile.locked) return;
     const period = getRotationalPeriod(tile.kind);
@@ -342,29 +430,32 @@ export const App = () => {
     setTiles((prev) => prev.map((t, i) => (i === idx ? { ...t, rotation: nextRot } : t)));
     setVisualAngles((prev) => prev.map((a, i) => (i === idx ? a + 90 : a)));
     setHistory((prev) => [...prev, { idx, prevRot, prevAngle }]);
-    setTileClicks((prev) => prev.map((c, i) => (i === idx ? c + 1 : c)));
+    setRotations((prev) => [...prev, idx]);
     setMoves((m) => m + 1);
     if (hintIdx === idx) setHintIdx(null);
   };
 
   const handleUndo = () => {
-    if (evaluation.solved || history.length === 0) return;
+    if (evaluation.solved || lockedSolvedDaily || history.length === 0) return;
     const last = history[history.length - 1];
     if (!last) return;
     playRelayClick(muted);
     setTiles((prev) => prev.map((t, i) => (i === last.idx ? { ...t, rotation: last.prevRot } : t)));
     setVisualAngles((prev) => prev.map((a, i) => (i === last.idx ? last.prevAngle : a)));
     setHistory((prev) => prev.slice(0, -1));
-    setMoves((m) => Math.max(0, m - 1));
+    // Encode undo in move stream and count as +1 move so players cannot trial-and-error farm PAR
+    setRotations((prev) => [...prev, -(last.idx + 1)]);
+    setMoves((m) => m + 1);
   };
 
   const handleReset = () => {
-    applyPuzzle(puzzle);
+    if (lockedSolvedDaily) return;
+    applyPuzzle(puzzle, null);
     setStatusBanner('Board reset to starting positions.');
   };
 
   const handleHint = () => {
-    if (evaluation.solved) return;
+    if (evaluation.solved || lockedSolvedDaily) return;
     const misalignedIdx = tiles.findIndex(
       (t) => t.inSolution && !t.locked && clicksToMatch(t.kind, t.rotation, t.solutionRotation) > 0
     );
@@ -373,64 +464,92 @@ export const App = () => {
       setHintsUsed((h) => h + 1);
       const r = Math.floor(misalignedIdx / puzzle.size) + 1;
       const c = (misalignedIdx % puzzle.size) + 1;
-      setStatusBanner(`Relay hint: check Row ${r}, Col ${c}.`);
+      setStatusBanner(`Relay hint: check Row ${r}, Col ${c} (hints cap medal at Clean Route).`);
     }
   };
 
-  const shareGrid = useMemo(
-    () => buildSpoilerFreeShareGrid(tiles, evaluation.energized, puzzle.size),
-    [tiles, evaluation.energized, puzzle.size]
-  );
+  const activeSparkline = useMemo(() => {
+    if (playerRecord?.efficiencySparkline) return playerRecord.efficiencySparkline;
+    if (rotations.length > 0) return replayAndVerifySolve(puzzle, rotations).efficiencySparkline;
+    return '🟢';
+  }, [playerRecord?.efficiencySparkline, puzzle, rotations]);
+
+  const activeMoves = playerRecord?.solved && !puzzle.customId ? playerRecord.moves : Math.max(1, moves);
+  const activeTimeSec = playerRecord?.solved && !puzzle.customId ? playerRecord.timeSec : Math.max(1, elapsedSec);
+  const activeHints = playerRecord?.solved && !puzzle.customId ? playerRecord.hintsUsed : hintsUsed;
+  const activePercentile =
+    playerRecord?.percentileBeat !== undefined
+      ? playerRecord.percentileBeat
+      : stats?.moveHistogram
+      ? computePercentileBeat(stats.moveHistogram, activeMoves)
+      : null;
 
   const shareTextPreview = useMemo(
     () =>
       formatRedditShareComment({
         puzzleNumber: puzzle.puzzleNumber,
         boardTitle: puzzle.title,
-        moves: Math.max(1, moves),
+        moves: activeMoves,
         par: puzzle.par,
-        timeSec: Math.max(1, elapsedSec),
+        timeSec: activeTimeSec,
         streak,
-        shareGrid,
+        hintsUsed: activeHints,
+        sparkline: activeSparkline,
+        percentileBeat: activePercentile,
+        subredditName,
       }),
-    [puzzle.puzzleNumber, puzzle.title, moves, puzzle.par, elapsedSec, streak, shareGrid]
+    [
+      puzzle.puzzleNumber,
+      puzzle.title,
+      activeMoves,
+      puzzle.par,
+      activeTimeSec,
+      streak,
+      activeHints,
+      activeSparkline,
+      activePercentile,
+      subredditName,
+    ]
   );
 
   const handleShareToComments = async () => {
     if (sharing || sharedNow) return;
+    if (isGuest) {
+      await handleCopyCard();
+      return;
+    }
     setSharing(true);
     try {
-      if (!isLiveReddit) {
+      if (!isLiveReddit || puzzle.customId) {
         if (navigator.clipboard) {
           await navigator.clipboard.writeText(shareTextPreview);
         }
         setSharedNow(true);
-        safeToast('Copied spoiler-free circuit scorecard!', setStatusBanner);
+        safeToast('Copied spoiler-free circuit card!', setStatusBanner);
         return;
       }
       const res = await fetch('/api/share', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          dateKey: puzzle.dateKey,
-          puzzleNumber: puzzle.puzzleNumber,
-          moves: Math.max(1, moves),
-          par: puzzle.par,
-          timeSec: Math.max(1, elapsedSec),
-          streak,
-          shareGrid,
-          boardTitle: puzzle.title,
-        }),
+        body: JSON.stringify({ dateKey: puzzle.dateKey }),
       });
-      if (!res.ok) throw new Error('Comment post failed');
+      if (!res.ok) {
+        const errBody: { message?: string } = await res.json().catch(() => ({}));
+        throw new Error(errBody.message ?? 'Comment post failed');
+      }
       const data: ShareScoreResponse = await res.json();
       setSharedNow(true);
       safeToast(data.message, setStatusBanner);
-    } catch {
+    } catch (err) {
       if (navigator.clipboard) {
         await navigator.clipboard.writeText(shareTextPreview).catch(() => {});
       }
-      safeToast('Copied scorecard to clipboard! Paste into comments.', setStatusBanner);
+      safeToast(
+        err instanceof Error
+          ? `${err.message} — copied card to clipboard instead.`
+          : 'Copied scorecard to clipboard! Paste into comments.',
+        setStatusBanner
+      );
     } finally {
       setSharing(false);
     }
@@ -439,7 +558,7 @@ export const App = () => {
   const handleCopyCard = async () => {
     try {
       await navigator.clipboard.writeText(shareTextPreview);
-      safeToast('Spoiler-free circuit grid copied!', setStatusBanner);
+      safeToast('Spoiler-free efficiency card copied!', setStatusBanner);
     } catch {
       safeToast('Copy unavailable in this browser context.', setStatusBanner);
     }
@@ -459,6 +578,10 @@ export const App = () => {
     e.preventDefault();
     const clean = forgeTitle.trim();
     if (clean.length < 3 || forging) return;
+    if (isGuest) {
+      safeToast('Log in to Reddit to publish a community board.', setStatusBanner);
+      return;
+    }
     setForging(true);
     try {
       if (!isLiveReddit) {
@@ -482,23 +605,44 @@ export const App = () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ title: clean, seedOffset: forgeSeed }),
       });
-      if (!res.ok) throw new Error('Forge failed');
+      if (!res.ok) {
+        const errBody: { message?: string } = await res.json().catch(() => ({}));
+        throw new Error(errBody.message ?? 'Forge failed');
+      }
       const data: ForgeBoardResponse = await res.json();
       setCommunityBoards((prev) => [data.board, ...prev].slice(0, 12));
       setForgeTitle('');
       setForgeSeed((s) => s + 17);
       safeToast(`Published "${data.board.title}" to community boards!`, setStatusBanner);
-    } catch {
-      safeToast('Could not publish board right now.', setStatusBanner);
+    } catch (err) {
+      safeToast(
+        err instanceof Error ? err.message : 'Could not publish board right now.',
+        setStatusBanner
+      );
     } finally {
       setForging(false);
     }
   };
 
-  const medal = getMedalForMoves(Math.max(1, moves), puzzle.par);
-  const formattedTime = `${Math.floor(elapsedSec / 60)}:${String(elapsedSec % 60).padStart(2, '0')}`;
+  const medal = getMedalForMoves(activeMoves, puzzle.par, activeHints);
+  const formattedTime = `${Math.floor(activeTimeSec / 60)}:${String(activeTimeSec % 60).padStart(2, '0')}`;
   const parRatePct =
     stats && stats.totalSolves > 0 ? Math.round((stats.parSolves / stats.totalSolves) * 100) : 0;
+
+  const histogramBars = useMemo(() => {
+    const raw = stats?.moveHistogram ?? {};
+    const entries = Object.entries(raw)
+      .map(([k, v]) => ({ moves: Number.parseInt(k, 10), count: v }))
+      .filter((x) => Number.isFinite(x.moves) && x.count > 0)
+      .sort((a, b) => a.moves - b.moves)
+      .slice(0, 7);
+    const maxCount = Math.max(1, ...entries.map((e) => e.count));
+    return entries.map((e) => ({
+      ...e,
+      widthPct: Math.max(10, Math.round((e.count / maxCount) * 100)),
+      isMine: evaluation.solved && e.moves === activeMoves,
+    }));
+  }, [stats?.moveHistogram, evaluation.solved, activeMoves]);
 
   return (
     <div className="min-h-screen w-full bg-[#f6f1e7] text-[#1d2128] flex flex-col items-center px-3 py-3 sm:py-5">
@@ -544,6 +688,14 @@ export const App = () => {
             </button>
           </div>
         </header>
+
+        {/* Guest Notice Banner */}
+        {isGuest && (
+          <div className="px-3 py-1.5 rounded-xl bg-[#f4e5c3] border border-[#c8a252] text-[11px] font-semibold text-[#6b4d12] text-center">
+            Guest mode — log in to Reddit to record streaks, join {subredditName} ranks, and post
+            verified scorecards.
+          </div>
+        )}
 
         {/* Navigation Tabs */}
         <nav
@@ -630,7 +782,9 @@ export const App = () => {
 
             {/* 5x5 Tactile Ceramic Switchboard Chassis */}
             <section
-              className="chassis-frame rounded-2xl p-3 sm:p-4"
+              className={`chassis-frame rounded-2xl p-3 sm:p-4 ${
+                victoryPop ? 'chassis-victory-shake' : ''
+              }`}
               aria-label="5 by 5 Switchboard Puzzle Grid"
             >
               <div
@@ -639,16 +793,22 @@ export const App = () => {
               >
                 {tiles.map((tile, idx) => {
                   const isLive = evaluation.energized[idx] ?? false;
+                  const depth = evaluation.depth[idx] ?? -1;
+                  const waveDelayMs = isLive && depth >= 0 ? Math.min(360, depth * 35) : 0;
                   const isHint = hintIdx === idx;
                   const isBlock = tile.kind === 'block';
                   const row = Math.floor(idx / puzzle.size) + 1;
                   const col = (idx % puzzle.size) + 1;
+                  const tileStyle = isLive
+                    ? ({ '--wave-delay': `${waveDelayMs}ms` } as CSSProperties)
+                    : undefined;
                   return (
                     <button
                       key={`${puzzle.dateKey}-${puzzle.customId ?? 'daily'}-${idx}`}
                       type="button"
-                      disabled={tile.locked || evaluation.solved}
+                      disabled={tile.locked || evaluation.solved || lockedSolvedDaily}
                       onClick={() => handleRotateTile(idx)}
+                      style={tileStyle}
                       data-testid={`tile-${idx}`}
                       aria-label={`Row ${row} Col ${col} ${tile.kind}${tile.relay ? ' relay' : ''}${
                         tile.locked ? ' locked' : ' rotatable'
@@ -656,7 +816,7 @@ export const App = () => {
                       className={`relative rounded-xl overflow-hidden p-0.5 select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-[#d9441e] ${
                         isBlock
                           ? 'ceramic-tile-block cursor-default'
-                          : tile.locked
+                          : tile.locked || evaluation.solved || lockedSolvedDaily
                           ? 'ceramic-tile cursor-default'
                           : 'ceramic-tile cursor-pointer'
                       } ${
@@ -672,6 +832,7 @@ export const App = () => {
                         visualAngle={visualAngles[idx] ?? tile.rotation * 90}
                         energized={isLive}
                         solved={evaluation.solved}
+                        waveDelayMs={waveDelayMs}
                       />
                     </button>
                   );
@@ -683,16 +844,18 @@ export const App = () => {
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    disabled={history.length === 0 || evaluation.solved}
+                    disabled={history.length === 0 || evaluation.solved || lockedSolvedDaily}
                     onClick={handleUndo}
+                    title="Reverts last rotation (+1 move)"
                     className="px-3 py-1.5 rounded-lg bg-[#fbf8f1] border border-[#cfc2aa] hover:border-[#b89040] disabled:opacity-45 text-xs font-bold cursor-pointer"
                   >
-                    ↶ Undo
+                    ↶ Undo (+1)
                   </button>
                   <button
                     type="button"
+                    disabled={lockedSolvedDaily}
                     onClick={handleReset}
-                    className="px-3 py-1.5 rounded-lg bg-[#fbf8f1] border border-[#cfc2aa] hover:border-[#b89040] text-xs font-bold cursor-pointer"
+                    className="px-3 py-1.5 rounded-lg bg-[#fbf8f1] border border-[#cfc2aa] hover:border-[#b89040] disabled:opacity-45 text-xs font-bold cursor-pointer"
                   >
                     ↺ Reset
                   </button>
@@ -700,7 +863,7 @@ export const App = () => {
 
                 <button
                   type="button"
-                  disabled={evaluation.solved}
+                  disabled={evaluation.solved || lockedSolvedDaily}
                   onClick={handleHint}
                   className="px-3 py-1.5 rounded-lg bg-[#f4e5c3] border border-[#c8a252] hover:bg-[#edd7a5] disabled:opacity-45 text-xs font-bold text-[#6b4d12] cursor-pointer"
                 >
@@ -709,7 +872,7 @@ export const App = () => {
               </div>
             </section>
 
-            {/* Victory & Spoiler-Free Reddit Share Panel */}
+            {/* Victory & Spoiler-Free Efficiency Share Panel */}
             {solvedBannerOpen && (
               <section
                 className="rounded-2xl bg-[#fbf8f1] border-2 border-[#0d7a5f] p-4 shadow-lg flex flex-col gap-3"
@@ -717,28 +880,74 @@ export const App = () => {
               >
                 <div className="flex items-center justify-between gap-2">
                   <div>
-                    <span className="inline-block text-[11px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded-full bg-[#e2f5ef] text-[#0d7a5f]">
-                      {medal === 'PAR'
-                        ? '⚡ PAR CIRCUIT MASTER'
-                        : medal === 'SILVER'
-                        ? '🟠 CLEAN ROUTE'
-                        : '🟢 CIRCUIT CLOSED'}
-                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="inline-block text-[11px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded-full bg-[#e2f5ef] text-[#0d7a5f]">
+                        {medal === 'PAR'
+                          ? '⚡ PAR CIRCUIT MASTER'
+                          : medal === 'SILVER'
+                          ? '🟠 CLEAN ROUTE'
+                          : '🟢 CIRCUIT CLOSED'}
+                      </span>
+                      {activePercentile !== null && (
+                        <span className="inline-block text-[11px] font-bold px-2 py-0.5 rounded-full bg-[#f4e5c3] text-[#6b4d12]">
+                          Beat {activePercentile}% of operators
+                        </span>
+                      )}
+                    </div>
                     <h2 className="text-lg font-extrabold mt-1">
-                      Solved in {moves} moves ({formattedTime})
+                      Solved in {activeMoves}/{puzzle.par} moves ({formattedTime})
                     </h2>
                   </div>
-                  <div className="text-right">
+                  <div className="text-right shrink-0">
                     <div className="text-lg font-extrabold text-[#d9441e] tabular-nums">
                       🔥 {streak}
                     </div>
-                    <div className="text-[10px] uppercase tracking-wider text-[#6e675b]">Streak</div>
+                    <div className="text-[10px] uppercase tracking-wider text-[#6e675b]">
+                      Next {utcCountdown}
+                    </div>
                   </div>
                 </div>
 
-                <pre className="rounded-xl bg-[#f3ede0] border border-[#d6cab3] p-3 text-center text-sm leading-snug font-mono overflow-x-auto">
-                  {shareGrid}
-                </pre>
+                {/* Truly Spoiler-Free Move Efficiency Sparkline */}
+                <div className="rounded-xl bg-[#f3ede0] border border-[#d6cab3] p-3 text-center">
+                  <pre className="text-base leading-snug font-mono overflow-x-auto">
+                    {activeSparkline}
+                  </pre>
+                  <div className="mt-1.5 text-[10px] text-[#6e675b]">
+                    🟧 on-line · ⚡ relay lock · ⬜ off-line · 🟢 solved — zero board spoilers
+                  </div>
+                </div>
+
+                {/* Live Subreddit Move Distribution Histogram */}
+                {histogramBars.length > 0 && (
+                  <div className="rounded-xl bg-[#f6f1e7] border border-[#dfd4be] p-2.5 flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-[#6e675b]">
+                      <span>Move Distribution</span>
+                      <span>Par {puzzle.par}</span>
+                    </div>
+                    {histogramBars.map((bar) => (
+                      <div key={bar.moves} className="flex items-center gap-2 text-[11px] tabular-nums">
+                        <span
+                          className={`w-8 text-right font-bold ${
+                            bar.isMine ? 'text-[#0d7a5f]' : 'text-[#5d5950]'
+                          }`}
+                        >
+                          {bar.moves}m
+                        </span>
+                        <div className="flex-1 h-4 rounded bg-[#e7decb] overflow-hidden">
+                          <div
+                            style={{ width: `${bar.widthPct}%` }}
+                            className={`h-full rounded flex items-center justify-end pr-1.5 text-[10px] font-bold text-white transition-all ${
+                              bar.isMine ? 'bg-[#0d7a5f]' : 'bg-[#b89040]'
+                            }`}
+                          >
+                            {bar.count}
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <button
@@ -750,36 +959,49 @@ export const App = () => {
                     {sharedNow
                       ? '✓ Shared to Comments'
                       : sharing
-                      ? 'Posting Comment...'
-                      : 'Post Result to Reddit Comments'}
+                      ? 'Posting Verified Card...'
+                      : isGuest
+                      ? 'Copy Verified Card (Guest)'
+                      : 'Post Verified Result to Comments'}
                   </button>
                   <button
                     type="button"
                     onClick={handleCopyCard}
                     className="py-2.5 px-4 rounded-xl bg-[#e8decb] hover:bg-[#ddd0b7] text-[#1d2128] text-xs font-bold cursor-pointer transition-colors"
                   >
-                    Copy Spoiler-Free Grid
+                    Copy Spoiler-Free Card
                   </button>
                 </div>
               </section>
             )}
 
-            {/* Compact Rules Hint */}
-            <p className="text-[11px] text-center text-[#6e675b]">
-              Tap any ceramic switch to rotate 90°. Energize every <strong>⚡ Relay</strong> and{' '}
-              <strong>OUT</strong> in <strong>Par {puzzle.par}</strong> moves or fewer.
-            </p>
+            {/* Compact Rules Hint & UTC Reset Clock */}
+            <div className="text-[11px] text-center text-[#6e675b] flex flex-col gap-0.5">
+              <p>
+                Tap any ceramic switch to rotate 90°. Energize every <strong>⚡ Relay</strong> and{' '}
+                <strong>OUT</strong> in <strong>Par {puzzle.par}</strong> moves or fewer.
+              </p>
+              <p className="tabular-nums text-[10px] text-[#847c6e]">
+                Next daily Switchboard in <strong>{utcCountdown} UTC</strong> · Server-verified 1
+                official attempt per board
+              </p>
+            </div>
           </>
         )}
 
         {/* TAB 2: SUBREDDIT LEADERBOARD & STATS */}
         {tab === 'leaderboard' && (
           <section className="rounded-2xl bg-[#fbf8f1] border border-[#d6cab3] p-4 flex flex-col gap-4">
-            <div>
-              <div className="text-[11px] font-bold uppercase tracking-wider text-[#8c6924]">
-                Subreddit Telemetry · Board #{puzzle.puzzleNumber}
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <div className="text-[11px] font-bold uppercase tracking-wider text-[#8c6924]">
+                  Subreddit Telemetry · Board #{puzzle.puzzleNumber}
+                </div>
+                <h2 className="text-lg font-extrabold">Today&apos;s Fastest Operators</h2>
               </div>
-              <h2 className="text-lg font-extrabold">Today&apos;s Fastest Operators</h2>
+              <span className="text-[11px] font-bold tabular-nums px-2 py-1 rounded-lg bg-[#f3ede0] border border-[#ddd1bc] text-[#6d5320]">
+                ⏱ {utcCountdown}
+              </span>
             </div>
 
             <div className="grid grid-cols-3 gap-2">
@@ -919,7 +1141,7 @@ export const App = () => {
               <h2 className="text-lg font-extrabold">Forge a Subreddit Switchboard</h2>
               <p className="text-xs text-[#6e675b] mt-0.5">
                 Roll a guaranteed-solvable circuit topology, name it, and publish it straight into
-                this subreddit&apos;s playable community rack.
+                this subreddit&apos;s playable community rack (1 board/day).
               </p>
             </div>
 
@@ -953,10 +1175,14 @@ export const App = () => {
 
               <button
                 type="submit"
-                disabled={forgeTitle.trim().length < 3 || forging}
+                disabled={forgeTitle.trim().length < 3 || forging || isGuest}
                 className="w-full py-2.5 rounded-xl bg-[#d9441e] hover:bg-[#c03917] disabled:opacity-45 text-white text-xs font-bold cursor-pointer"
               >
-                {forging ? 'Publishing to Subreddit...' : 'Publish Board to Community Rack'}
+                {isGuest
+                  ? 'Log in to Publish Board'
+                  : forging
+                  ? 'Publishing to Subreddit...'
+                  : 'Publish Board to Community Rack'}
               </button>
             </form>
 
@@ -974,7 +1200,7 @@ export const App = () => {
                     key={board.id}
                     type="button"
                     onClick={() => {
-                      applyPuzzle(board.puzzle);
+                      applyPuzzle(board.puzzle, null);
                       setTab('play');
                       setStatusBanner(`Loaded community board "${board.title}" by ${board.author}.`);
                     }}
@@ -998,7 +1224,7 @@ export const App = () => {
 
         {playerRecord && !solvedBannerOpen && tab === 'play' && (
           <div className="text-[11px] text-center text-[#0d7a5f] font-semibold">
-            ✓ Best recorded on this board: {playerRecord.moves}/{puzzle.par} moves (
+            ✓ Verified record on this board: {playerRecord.moves}/{puzzle.par} moves (
             {playerRecord.timeSec}s)
           </div>
         )}

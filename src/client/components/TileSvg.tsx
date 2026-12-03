@@ -5,12 +5,22 @@ type TileSvgProps = {
   visualAngle: number;
   energized: boolean;
   solved: boolean;
+  waveDelayMs?: number;
 };
 
-export const TileSvg = ({ tile, visualAngle, energized, solved }: TileSvgProps) => {
+export const TileSvg = ({
+  tile,
+  visualAngle,
+  energized,
+  solved,
+  waveDelayMs = 0,
+}: TileSvgProps) => {
   const strokeColor = solved && energized ? '#0d7a5f' : energized ? '#d9441e' : '#b2a796';
   const glowColor = solved && energized ? 'rgba(13,122,95,0.28)' : 'rgba(217,68,30,0.26)';
   const capColor = energized ? '#c4963c' : '#b5a78f';
+  const strokeTransition = {
+    transition: `stroke 180ms ease ${waveDelayMs}ms, fill 180ms ease ${waveDelayMs}ms`,
+  };
 
   if (tile.kind === 'block') {
     return (
@@ -88,7 +98,14 @@ export const TileSvg = ({ tile, visualAngle, energized, solved }: TileSvgProps) 
         </g>
 
         {/* Conductive copper / signal trace */}
-        <g stroke={strokeColor} strokeWidth="11" strokeLinecap="butt" strokeLinejoin="round" fill="none">
+        <g
+          stroke={strokeColor}
+          strokeWidth="11"
+          strokeLinecap="butt"
+          strokeLinejoin="round"
+          fill="none"
+          style={strokeTransition}
+        >
           {tile.kind === 'source' && <line x1="50" y1="50" x2="100" y2="50" />}
           {tile.kind === 'target' && <line x1="0" y1="50" x2="50" y2="50" />}
           {tile.kind === 'straight' && <line x1="50" y1="0" x2="50" y2="100" />}
@@ -181,7 +198,7 @@ export const TileSvg = ({ tile, visualAngle, energized, solved }: TileSvgProps) 
       )}
 
       {tile.relay && (
-        <g>
+        <g className={energized ? 'relay-energized-pop' : undefined}>
           <circle
             cx="50"
             cy="50"
@@ -189,6 +206,7 @@ export const TileSvg = ({ tile, visualAngle, energized, solved }: TileSvgProps) 
             fill={energized ? '#f8b93a' : '#efe7d6'}
             stroke={energized ? '#9a6309' : '#b48d3e'}
             strokeWidth="3.5"
+            style={strokeTransition}
           />
           <path
             d="M 52 39 L 43 51 L 50 51 L 48 61 L 57 49 L 50 49 Z"

@@ -14,12 +14,14 @@ import type {
   SubredditDayStats,
 } from '../../shared/api';
 import {
+  computePercentileBeat,
   formatRedditShareComment,
   generateDailyPuzzle,
   getMedalForMoves,
   getPuzzleNumberForDate,
   getRecentDateKeys,
   getUtcDateKey,
+  replayAndVerifySolve,
 } from '../../shared/puzzle';
 
 type ErrorResponse = {
@@ -29,6 +31,9 @@ type ErrorResponse = {
 
 export const api = new Hono();
 
+const BLOCKED_TITLE_RE =
+  /(https?:\/\/|www\.|discord\.gg|\bfuck\b|\bshit\b|\bslur\b|\bnazi\b|\bporn\b|\bscam\b)/i;
+
 function isPreviousUtcDay(prevDateKey: string, currentDateKey: string): boolean {
   const prevMs = Date.parse(`${prevDateKey}T00:00:00Z`);
   const curMs = Date.parse(`${currentDateKey}T00:00:00Z`);
@@ -36,9 +41,22 @@ function isPreviousUtcDay(prevDateKey: string, currentDateKey: string): boolean 
   return Math.round((curMs - prevMs) / 86_400_000) === 1;
 }
 
+async function loadMoveHistogram(dateKey: string): Promise<Record<string, number>> {
+  const raw = await redis.hGetAll(`sb:hist:${dateKey}`);
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const n = Number.parseInt(v ?? '0', 10);
+    if (Number.isFinite(n) && n > 0) out[k] = n;
+  }
+  return out;
+}
+
 async function loadDayStats(dateKey: string): Promise<SubredditDayStats> {
   const key = `sb:stats:${dateKey}`;
-  const raw = await redis.hGetAll(key);
+  const [raw, moveHistogram] = await Promise.all([
+    redis.hGetAll(key),
+    loadMoveHistogram(dateKey),
+  ]);
   const totalSolves = Number.parseInt(raw.totalSolves ?? '0', 10) || 0;
   const parSolves = Number.parseInt(raw.parSolves ?? '0', 10) || 0;
   const totalMoves = Number.parseInt(raw.totalMoves ?? '0', 10) || 0;
@@ -60,6 +78,7 @@ async function loadDayStats(dateKey: string): Promise<SubredditDayStats> {
     parSolves,
     avgMoves: totalSolves > 0 ? Math.round((totalMoves / totalSolves) * 10) / 10 : 0,
     hottestTileIndex,
+    moveHistogram,
   };
 }
 
@@ -86,8 +105,7 @@ async function loadLeaderboard(dateKey: string): Promise<LeaderboardEntry[]> {
         'medal' in parsed &&
         'solvedAt' in parsed
       ) {
-        const entry = parsed as LeaderboardEntry;
-        out.push(entry);
+        out.push(parsed as LeaderboardEntry);
       }
     } catch {
       // Ignore malformed legacy entry
@@ -97,12 +115,21 @@ async function loadLeaderboard(dateKey: string): Promise<LeaderboardEntry[]> {
 }
 
 async function loadCommunityBoards(): Promise<CommunityBoardSummary[]> {
-  const raw = await redis.get('sb:community:boards');
+  const [raw, playsMap] = await Promise.all([
+    redis.get('sb:community:boards'),
+    redis.hGetAll('sb:cb:plays'),
+  ]);
   if (!raw) return [];
   try {
     const parsed: unknown = JSON.parse(raw);
     if (Array.isArray(parsed)) {
-      return parsed.slice(0, 12);
+      return (parsed as CommunityBoardSummary[]).slice(0, 12).map((b) => {
+        const atomicPlays = Number.parseInt(playsMap[b.id] ?? '', 10);
+        return {
+          ...b,
+          plays: Number.isFinite(atomicPlays) ? Math.max(b.plays, atomicPlays) : b.plays,
+        };
+      });
     }
   } catch {
     return [];
@@ -110,18 +137,27 @@ async function loadCommunityBoards(): Promise<CommunityBoardSummary[]> {
   return [];
 }
 
-async function loadPlayerProfile(username: string): Promise<{
+async function loadPlayerProfile(
+  username: string,
+  todayKey: string
+): Promise<{
   streak: number;
   bestStreak: number;
   totalSolved: number;
   lastSolvedDate: string;
 }> {
   const raw = await redis.hGetAll(`sb:user:${username}`);
+  const storedStreak = Number.parseInt(raw.streak ?? '0', 10) || 0;
+  const bestStreak = Number.parseInt(raw.bestStreak ?? '0', 10) || 0;
+  const totalSolved = Number.parseInt(raw.totalSolved ?? '0', 10) || 0;
+  const lastSolvedDate = raw.lastSolvedDate ?? '';
+  const streakActive =
+    lastSolvedDate === todayKey || isPreviousUtcDay(lastSolvedDate, todayKey);
   return {
-    streak: Number.parseInt(raw.streak ?? '0', 10) || 0,
-    bestStreak: Number.parseInt(raw.bestStreak ?? '0', 10) || 0,
-    totalSolved: Number.parseInt(raw.totalSolved ?? '0', 10) || 0,
-    lastSolvedDate: raw.lastSolvedDate ?? '',
+    streak: streakActive ? storedStreak : 0,
+    bestStreak,
+    totalSolved,
+    lastSolvedDate,
   };
 }
 
@@ -147,19 +183,24 @@ api.get('/init', async (c) => {
     requestedDate && recentArchiveKeys.includes(requestedDate) ? requestedDate : todayKey;
 
   try {
-    const username = (await reddit.getCurrentUsername()) ?? 'operator';
+    const currentUsername = await reddit.getCurrentUsername();
+    const isGuest = !currentUsername;
+    const username = currentUsername ?? 'guest';
     const puzzle = generateDailyPuzzle(activeDateKey);
 
     const [stats, leaderboard, playerRecord, profile, communityBoards] = await Promise.all([
       loadDayStats(activeDateKey),
       loadLeaderboard(activeDateKey),
-      loadPlayerDayRecord(username, activeDateKey),
-      loadPlayerProfile(username),
+      isGuest ? Promise.resolve(null) : loadPlayerDayRecord(username, activeDateKey),
+      isGuest
+        ? Promise.resolve({ streak: 0, bestStreak: 0, totalSolved: 0, lastSolvedDate: '' })
+        : loadPlayerProfile(username, todayKey),
       loadCommunityBoards(),
     ]);
 
     return c.json<InitGameResponse>({
       username,
+      isGuest,
       subredditName: subredditName ?? 'switchboard',
       postId: postId ?? 'local-post',
       todayKey,
@@ -188,27 +229,102 @@ api.get('/init', async (c) => {
 api.post('/solve', async (c) => {
   try {
     const body = await c.req.json<SubmitSolveRequest>();
-    const username = (await reddit.getCurrentUsername()) ?? 'operator';
+    const currentUsername = await reddit.getCurrentUsername();
     const todayKey = getUtcDateKey();
-    const dateKey = body.dateKey || todayKey;
-    const moves = Math.max(1, Math.floor(body.moves));
-    const timeSec = Math.max(1, Math.floor(body.timeSec));
-    const hintsUsed = Math.max(0, Math.floor(body.hintsUsed));
-    const par = Math.max(1, Math.floor(body.par));
-    const medal = getMedalForMoves(moves, par);
+    const recentKeys = getRecentDateKeys(todayKey, 7);
+    const rotations = Array.isArray(body.rotations) ? body.rotations : [];
+    if (rotations.length === 0 || rotations.length > 500) {
+      return c.json<ErrorResponse>(
+        { status: 'error', message: 'Invalid move sequence submitted' },
+        400
+      );
+    }
 
-    const profile = await loadPlayerProfile(username);
+    const rawTime = Number(body.timeSec);
+    const timeSec = Number.isFinite(rawTime) ? Math.max(1, Math.min(86400, Math.floor(rawTime))) : 1;
+    const rawHints = Number(body.hintsUsed);
+    const hintsUsed = Number.isFinite(rawHints) ? Math.max(0, Math.min(50, Math.floor(rawHints))) : 0;
 
-    // Community custom board play tracking
+    // Community board solve verification + atomic play count
     if (body.customId) {
       const boards = await loadCommunityBoards();
-      const updated = boards.map((b) =>
-        b.id === body.customId ? { ...b, plays: b.plays + 1 } : b
-      );
-      await redis.set('sb:community:boards', JSON.stringify(updated));
-      const [stats, leaderboard] = await Promise.all([
+      const targetBoard = boards.find((b) => b.id === body.customId);
+      if (!targetBoard) {
+        return c.json<ErrorResponse>({ status: 'error', message: 'Community board not found' }, 404);
+      }
+      const verified = replayAndVerifySolve(targetBoard.puzzle, rotations);
+      if (!verified.solved || verified.moves <= 0) {
+        return c.json<ErrorResponse>(
+          { status: 'error', message: 'Submitted move sequence does not solve this board' },
+          400
+        );
+      }
+      const medal = getMedalForMoves(verified.moves, targetBoard.puzzle.par, hintsUsed);
+      if (currentUsername) {
+        const playGuardKey = `sb:cb:played:${body.customId}:${currentUsername}`;
+        const alreadyPlayed = await redis.get(playGuardKey);
+        if (!alreadyPlayed) {
+          await redis.set(playGuardKey, '1');
+          await redis.hIncrBy('sb:cb:plays', body.customId, 1);
+        }
+      }
+      const [stats, leaderboard, profile] = await Promise.all([
         loadDayStats(todayKey),
         loadLeaderboard(todayKey),
+        currentUsername
+          ? loadPlayerProfile(currentUsername, todayKey)
+          : Promise.resolve({ streak: 0, bestStreak: 0, totalSolved: 0, lastSolvedDate: '' }),
+      ]);
+      return c.json<SubmitSolveResponse>({
+        ok: true,
+        record: {
+          dateKey: targetBoard.puzzle.dateKey,
+          solved: true,
+          moves: verified.moves,
+          timeSec,
+          hintsUsed,
+          medal,
+          sharedToComments: false,
+          efficiencySparkline: verified.efficiencySparkline,
+          percentileBeat: null,
+        },
+        streak: profile.streak,
+        bestStreak: profile.bestStreak,
+        totalSolved: profile.totalSolved,
+        stats,
+        leaderboard,
+      });
+    }
+
+    // Daily board: strictly validate dateKey within 7-day archive window
+    const dateKey = typeof body.dateKey === 'string' && recentKeys.includes(body.dateKey)
+      ? body.dateKey
+      : '';
+    if (!dateKey) {
+      return c.json<ErrorResponse>(
+        { status: 'error', message: 'Invalid or expired puzzle date' },
+        400
+      );
+    }
+
+    const canonicalPuzzle = generateDailyPuzzle(dateKey);
+    const verified = replayAndVerifySolve(canonicalPuzzle, rotations);
+    if (!verified.solved || verified.moves <= 0) {
+      return c.json<ErrorResponse>(
+        { status: 'error', message: 'Submitted move sequence does not solve the circuit' },
+        400
+      );
+    }
+
+    const par = canonicalPuzzle.par;
+    const moves = verified.moves;
+    const medal = getMedalForMoves(moves, par, hintsUsed);
+
+    // Guest users: return verified local result without polluting Redis leaderboard or shared stats
+    if (!currentUsername) {
+      const [stats, leaderboard] = await Promise.all([
+        loadDayStats(dateKey),
+        loadLeaderboard(dateKey),
       ]);
       return c.json<SubmitSolveResponse>({
         ok: true,
@@ -220,6 +336,33 @@ api.post('/solve', async (c) => {
           hintsUsed,
           medal,
           sharedToComments: false,
+          efficiencySparkline: verified.efficiencySparkline,
+          percentileBeat: computePercentileBeat(stats.moveHistogram, moves),
+        },
+        streak: 0,
+        bestStreak: 0,
+        totalSolved: 0,
+        stats,
+        leaderboard,
+      });
+    }
+
+    const username = currentUsername;
+    const profile = await loadPlayerProfile(username, todayKey);
+    const existing = await loadPlayerDayRecord(username, dateKey);
+
+    // Enforce one official attempt per daily board (prevents replay-farming PAR after seeing solution)
+    if (existing && existing.solved) {
+      const [stats, leaderboard] = await Promise.all([
+        loadDayStats(dateKey),
+        loadLeaderboard(dateKey),
+      ]);
+      return c.json<SubmitSolveResponse>({
+        ok: true,
+        alreadySolved: true,
+        record: {
+          ...existing,
+          percentileBeat: computePercentileBeat(stats.moveHistogram, existing.moves),
         },
         streak: profile.streak,
         bestStreak: profile.bestStreak,
@@ -229,89 +372,77 @@ api.post('/solve', async (c) => {
       });
     }
 
-    const existing = await loadPlayerDayRecord(username, dateKey);
-    const recKey = `sb:rec:${dateKey}:${username}`;
-    const record: PlayerDailyRecord = existing
-      ? {
-          ...existing,
-          moves: Math.min(existing.moves, moves),
-          timeSec: moves < existing.moves ? timeSec : Math.min(existing.timeSec, timeSec),
-          medal: getMedalForMoves(Math.min(existing.moves, moves), par),
-        }
-      : {
-          dateKey,
-          solved: true,
-          moves,
-          timeSec,
-          hintsUsed,
-          medal,
-          sharedToComments: false,
-        };
-
-    await redis.set(recKey, JSON.stringify(record));
-
-    let nextStreak = profile.streak;
-    let nextBest = profile.bestStreak;
-    let nextTotal = profile.totalSolved;
-
-    if (!existing) {
-      const statsKey = `sb:stats:${dateKey}`;
-      await redis.hIncrBy(statsKey, 'totalSolves', 1);
-      await redis.hIncrBy(statsKey, 'totalMoves', moves);
-      if (medal === 'PAR') {
-        await redis.hIncrBy(statsKey, 'parSolves', 1);
-      }
-      if (Array.isArray(body.rotatedTileCounts)) {
-        for (let i = 0; i < Math.min(25, body.rotatedTileCounts.length); i++) {
-          const clicks = body.rotatedTileCounts[i] ?? 0;
-          if (clicks > 0) {
-            await redis.hIncrBy(statsKey, `tile_${i}`, clicks);
-          }
-        }
-      }
-
-      nextTotal += 1;
-      if (dateKey === todayKey) {
-        if (profile.lastSolvedDate === todayKey) {
-          nextStreak = Math.max(1, profile.streak);
-        } else if (isPreviousUtcDay(profile.lastSolvedDate, todayKey)) {
-          nextStreak = profile.streak + 1;
-        } else {
-          nextStreak = 1;
-        }
-        nextBest = Math.max(profile.bestStreak, nextStreak);
-        await redis.hSet(`sb:user:${username}`, {
-          streak: String(nextStreak),
-          bestStreak: String(nextBest),
-          totalSolved: String(nextTotal),
-          lastSolvedDate: todayKey,
-        });
-      } else {
-        await redis.hSet(`sb:user:${username}`, {
-          totalSolved: String(nextTotal),
-        });
+    const statsKey = `sb:stats:${dateKey}`;
+    await redis.hIncrBy(statsKey, 'totalSolves', 1);
+    await redis.hIncrBy(statsKey, 'totalMoves', moves);
+    await redis.hIncrBy(`sb:hist:${dateKey}`, String(moves), 1);
+    if (medal === 'PAR') {
+      await redis.hIncrBy(statsKey, 'parSolves', 1);
+    }
+    for (let i = 0; i < Math.min(25, verified.rotatedTileCounts.length); i++) {
+      const clicks = verified.rotatedTileCounts[i] ?? 0;
+      if (clicks > 0) {
+        await redis.hIncrBy(statsKey, `tile_${i}`, clicks);
       }
     }
 
-    // Leaderboard score: fewer moves first, then faster seconds
-    const compositeScore = record.moves * 10000 + Math.min(9999, record.timeSec);
-    await redis.zAdd(`sb:lb:${dateKey}`, { member: username, score: compositeScore });
-    const lbEntry: LeaderboardEntry = {
-      username,
-      moves: record.moves,
-      timeSec: record.timeSec,
-      par,
-      medal: record.medal,
-      solvedAt: new Date().toISOString(),
-    };
-    await redis.hSet(`sb:lbmeta:${dateKey}`, {
-      [username]: JSON.stringify(lbEntry),
-    });
+    const nextTotal = profile.totalSolved + 1;
+    let nextStreak = profile.streak;
+    let nextBest = profile.bestStreak;
 
-    const [stats, leaderboard] = await Promise.all([
+    if (dateKey === todayKey) {
+      if (profile.lastSolvedDate === todayKey) {
+        nextStreak = Math.max(1, profile.streak);
+      } else if (isPreviousUtcDay(profile.lastSolvedDate, todayKey)) {
+        nextStreak = profile.streak + 1;
+      } else {
+        nextStreak = 1;
+      }
+      nextBest = Math.max(profile.bestStreak, nextStreak);
+      await redis.hSet(`sb:user:${username}`, {
+        streak: String(nextStreak),
+        bestStreak: String(nextBest),
+        totalSolved: String(nextTotal),
+        lastSolvedDate: todayKey,
+      });
+    } else {
+      await redis.hSet(`sb:user:${username}`, {
+        totalSolved: String(nextTotal),
+      });
+    }
+
+    const [stats, leaderboardAfter] = await Promise.all([
       loadDayStats(dateKey),
-      loadLeaderboard(dateKey),
+      (async () => {
+        const compositeScore = moves * 10000 + Math.min(9999, timeSec);
+        await redis.zAdd(`sb:lb:${dateKey}`, { member: username, score: compositeScore });
+        const lbEntry: LeaderboardEntry = {
+          username,
+          moves,
+          timeSec,
+          par,
+          medal,
+          solvedAt: new Date().toISOString(),
+        };
+        await redis.hSet(`sb:lbmeta:${dateKey}`, {
+          [username]: JSON.stringify(lbEntry),
+        });
+        return loadLeaderboard(dateKey);
+      })(),
     ]);
+
+    const record: PlayerDailyRecord = {
+      dateKey,
+      solved: true,
+      moves,
+      timeSec,
+      hintsUsed,
+      medal,
+      sharedToComments: false,
+      efficiencySparkline: verified.efficiencySparkline,
+      percentileBeat: computePercentileBeat(stats.moveHistogram, moves),
+    };
+    await redis.set(`sb:rec:${dateKey}:${username}`, JSON.stringify(record));
 
     return c.json<SubmitSolveResponse>({
       ok: true,
@@ -320,7 +451,7 @@ api.post('/solve', async (c) => {
       bestStreak: nextBest,
       totalSolved: nextTotal,
       stats,
-      leaderboard,
+      leaderboard: leaderboardAfter,
     });
   } catch (error) {
     console.error('Switchboard /api/solve error:', error);
@@ -335,7 +466,7 @@ api.post('/solve', async (c) => {
 });
 
 api.post('/share', async (c) => {
-  const { postId } = context;
+  const { postId, subredditName } = context;
   if (!postId) {
     return c.json<ErrorResponse>(
       { status: 'error', message: 'Cannot comment outside a Reddit post context' },
@@ -343,16 +474,55 @@ api.post('/share', async (c) => {
     );
   }
   try {
+    const username = await reddit.getCurrentUsername();
+    if (!username) {
+      return c.json<ErrorResponse>(
+        { status: 'error', message: 'Log in to Reddit to post your scorecard comment' },
+        401
+      );
+    }
+
     const body = await c.req.json<ShareScoreRequest>();
-    const username = (await reddit.getCurrentUsername()) ?? 'operator';
+    const todayKey = getUtcDateKey();
+    const recentKeys = getRecentDateKeys(todayKey, 7);
+    const dateKey = typeof body.dateKey === 'string' && recentKeys.includes(body.dateKey)
+      ? body.dateKey
+      : '';
+    if (!dateKey) {
+      return c.json<ErrorResponse>({ status: 'error', message: 'Invalid puzzle date' }, 400);
+    }
+
+    const existing = await loadPlayerDayRecord(username, dateKey);
+    if (!existing || !existing.solved) {
+      return c.json<ErrorResponse>(
+        { status: 'error', message: 'Solve this board before sharing to comments' },
+        400
+      );
+    }
+    if (existing.sharedToComments) {
+      return c.json<ErrorResponse>(
+        { status: 'error', message: 'Scorecard already shared to comments for this board' },
+        409
+      );
+    }
+
+    const [profile, stats] = await Promise.all([
+      loadPlayerProfile(username, todayKey),
+      loadDayStats(dateKey),
+    ]);
+    const puzzle = generateDailyPuzzle(dateKey);
+
     const text = formatRedditShareComment({
-      puzzleNumber: body.puzzleNumber,
-      boardTitle: body.boardTitle,
-      moves: body.moves,
-      par: body.par,
-      timeSec: body.timeSec,
-      streak: body.streak,
-      shareGrid: body.shareGrid,
+      puzzleNumber: puzzle.puzzleNumber,
+      boardTitle: puzzle.title,
+      moves: existing.moves,
+      par: puzzle.par,
+      timeSec: existing.timeSec,
+      streak: profile.streak,
+      hintsUsed: existing.hintsUsed,
+      sparkline: existing.efficiencySparkline ?? '🟢',
+      percentileBeat: computePercentileBeat(stats.moveHistogram, existing.moves),
+      subredditName: subredditName ?? 'switchboard',
     });
 
     const comment = await reddit.submitComment({
@@ -361,18 +531,15 @@ api.post('/share', async (c) => {
       runAs: 'USER',
     });
 
-    const existing = await loadPlayerDayRecord(username, body.dateKey);
-    if (existing) {
-      await redis.set(
-        `sb:rec:${body.dateKey}:${username}`,
-        JSON.stringify({ ...existing, sharedToComments: true })
-      );
-    }
+    await redis.set(
+      `sb:rec:${dateKey}:${username}`,
+      JSON.stringify({ ...existing, sharedToComments: true })
+    );
 
     return c.json<ShareScoreResponse>({
       ok: true,
       commentId: comment.id,
-      message: 'Posted spoiler-free circuit card to comments!',
+      message: 'Posted verified spoiler-free circuit card to comments!',
     });
   } catch (error) {
     console.error('Switchboard /api/share error:', error);
@@ -388,19 +555,48 @@ api.post('/share', async (c) => {
 
 api.post('/forge', async (c) => {
   try {
+    const username = await reddit.getCurrentUsername();
+    if (!username) {
+      return c.json<ErrorResponse>(
+        { status: 'error', message: 'Log in to Reddit to publish a community board' },
+        401
+      );
+    }
+
     const body = await c.req.json<ForgeBoardRequest>();
-    const username = (await reddit.getCurrentUsername()) ?? 'operator';
-    const cleanTitle = (body.title ?? '').trim().slice(0, 36);
+    const cleanTitle = (body.title ?? '')
+      .replace(/[\r\n\t]+/g, ' ')
+      .trim()
+      .slice(0, 36);
     if (cleanTitle.length < 3) {
       return c.json<ErrorResponse>(
         { status: 'error', message: 'Board title must be at least 3 characters' },
         400
       );
     }
+    if (BLOCKED_TITLE_RE.test(cleanTitle)) {
+      return c.json<ErrorResponse>(
+        { status: 'error', message: 'Board title contains disallowed links or words' },
+        400
+      );
+    }
+
     const todayKey = getUtcDateKey();
-    const id = `cb_${Date.now().toString(36)}_${Math.abs(Math.floor(body.seedOffset)) % 9999}`;
+    const rateKey = `sb:forge:${todayKey}:${username}`;
+    const alreadyForged = await redis.get(rateKey);
+    if (alreadyForged) {
+      return c.json<ErrorResponse>(
+        { status: 'error', message: 'You can forge 1 community board per day (UTC)' },
+        429
+      );
+    }
+
+    const safeSeed = Number.isFinite(Number(body.seedOffset))
+      ? Math.abs(Math.floor(Number(body.seedOffset))) % 9999
+      : 101;
+    const id = `cb_${Date.now().toString(36)}_${safeSeed}`;
     const puzzle = generateDailyPuzzle(todayKey, {
-      salt: `community:${username}:${body.seedOffset}:${cleanTitle}`,
+      salt: `community:${username}:${safeSeed}:${cleanTitle}`,
       titleOverride: cleanTitle,
       author: username,
       customId: id,
@@ -418,6 +614,7 @@ api.post('/forge', async (c) => {
     const existing = await loadCommunityBoards();
     const nextList = [board, ...existing].slice(0, 12);
     await redis.set('sb:community:boards', JSON.stringify(nextList));
+    await redis.set(rateKey, id);
 
     return c.json<ForgeBoardResponse>({
       ok: true,

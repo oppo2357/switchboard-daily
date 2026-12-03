@@ -84,6 +84,7 @@ export function clicksToMatch(kind: TileKind, fromRot: number, toRot: number): n
 
 export type CircuitEvaluation = {
   energized: boolean[];
+  depth: number[];
   targetEnergized: boolean;
   relaysTotal: number;
   relaysEnergized: number;
@@ -93,16 +94,19 @@ export type CircuitEvaluation = {
 export function evaluateCircuit(tiles: readonly TileSpec[], size = GRID_SIZE): CircuitEvaluation {
   const n = size * size;
   const energized = Array.from({ length: n }, () => false);
+  const depth = Array.from({ length: n }, () => -1);
   const sourceIdx = tiles.findIndex((t) => t.kind === 'source');
   if (sourceIdx >= 0) {
     const queue: number[] = [sourceIdx];
     energized[sourceIdx] = true;
+    depth[sourceIdx] = 0;
     let head = 0;
     while (head < queue.length) {
       const cur = queue[head++];
       if (cur === undefined) break;
       const curTile = tiles[cur];
       if (!curTile) continue;
+      const curDepth = depth[cur] ?? 0;
       const r = Math.floor(cur / size);
       const c = cur % size;
       const ports = getTilePorts(curTile.kind, curTile.rotation);
@@ -117,6 +121,7 @@ export function evaluateCircuit(tiles: readonly TileSpec[], size = GRID_SIZE): C
         const nextPorts = getTilePorts(nextTile.kind, nextTile.rotation);
         if (nextPorts.includes(oppositeDir(dir))) {
           energized[ni] = true;
+          depth[ni] = curDepth + 1;
           queue.push(ni);
         }
       }
@@ -141,6 +146,7 @@ export function evaluateCircuit(tiles: readonly TileSpec[], size = GRID_SIZE): C
 
   return {
     energized,
+    depth,
     targetEnergized,
     relaysTotal,
     relaysEnergized,
@@ -253,9 +259,9 @@ export function generateDailyPuzzle(
   const sourceIdx = sourceRow * size;
   const targetIdx = targetRow * size + (size - 1);
 
-  // Carve a scenic non-self-intersecting path from sourceIdx to targetIdx via randomized DFS
+  // Carve a scenic non-self-intersecting path from sourceIdx to targetIdx via single randomized DFS
   let bestPath: number[] = [];
-  for (let attempt = 0; attempt < 80; attempt++) {
+  {
     const visited = new Set<number>([sourceIdx]);
     const path: number[] = [sourceIdx];
     const dfs = (cur: number): boolean => {
@@ -272,7 +278,6 @@ export function generateDailyPuzzle(
       for (const d of dirs) {
         const nxt = getNeighbor(cur, d, size);
         if (nxt === null || visited.has(nxt)) continue;
-        // Avoid stepping straight to target too early
         if (nxt === targetIdx && path.length + 1 < targetPathMin) continue;
         visited.add(nxt);
         path.push(nxt);
@@ -285,7 +290,6 @@ export function generateDailyPuzzle(
 
     if (dfs(sourceIdx)) {
       bestPath = path;
-      break;
     }
   }
 
@@ -317,24 +321,20 @@ export function generateDailyPuzzle(
     }
   }
 
-  // Carve an optional short relay spur from an interior path node to create a Tee junction
+  // Carve a short relay branch off the main path and include both spur1 and spur2 cleanly in-circuit
   const relayIndices = new Set<number>();
   if (bestPath.length >= 5) {
-    // Pick 1 primary relay along the main path
     const mainRelayIdx = bestPath[Math.floor(bestPath.length / 2)];
     if (mainRelayIdx !== undefined && mainRelayIdx !== sourceIdx && mainRelayIdx !== targetIdx) {
       relayIndices.add(mainRelayIdx);
     }
 
-    // Try adding a second relay via a 1-2 tile branch off the main path
     const branchCandidates = bestPath.slice(2, bestPath.length - 2);
     for (const anchor of branchCandidates) {
       if ((adj[anchor]?.size ?? 0) >= 3) continue;
-      const dirs: Direction[] = [0, 1, 2, 3];
-      for (const d of dirs) {
+      for (const d of [0, 1, 2, 3] as const) {
         const spur1 = getNeighbor(anchor, d, size);
         if (spur1 === null || inCircuit.has(spur1)) continue;
-        // Extend one step further if possible so relay is a straight/corner rather than dead-end
         let spur2: number | null = null;
         let d2Found: Direction | null = null;
         for (const d2 of [0, 1, 2, 3] as const) {
@@ -350,11 +350,11 @@ export function generateDailyPuzzle(
           adj[spur1]?.add(oppositeDir(d));
           adj[spur1]?.add(d2Found);
           adj[spur2]?.add(oppositeDir(d2Found));
-          // Give spur2 a 2nd port pointing to a neighboring non-circuit cell or loop back? Keep spur1 as the relay!
-          inCircuit.add(spur1);
-          relayIndices.add(spur1);
-          // Give spur2 an extra aesthetic pipe port (not required)
+          // Keep spur2 as a clean conductive straight/corner extension in-circuit
           adj[spur2]?.add(d2Found);
+          inCircuit.add(spur1);
+          inCircuit.add(spur2);
+          relayIndices.add(spur1);
           break;
         }
       }
@@ -407,7 +407,6 @@ export function generateDailyPuzzle(
       continue;
     }
 
-    // Non-circuit cell: place ceramic insulator block or realistic decoy pipe
     const roll = rng();
     if (blocksPlaced < targetBlocks && roll < 0.34) {
       blocksPlaced += 1;
@@ -447,7 +446,6 @@ export function generateDailyPuzzle(
     par += clicksToMatch(t.kind, t.rotation, t.solutionRotation);
   }
 
-  // Guarantee non-trivial start: if solved or par < 5, scramble more circuit tiles
   if (evaluateCircuit(tiles, size).solved || par < 5) {
     par = 0;
     for (const { t } of circuitRotatables) {
@@ -473,34 +471,115 @@ export function generateDailyPuzzle(
   };
 }
 
-export function getMedalForMoves(moves: number, par: number): 'PAR' | 'SILVER' | 'SOLVED' {
+export function applySolvedState(puzzle: DailyPuzzle): TileSpec[] {
+  return puzzle.tiles.map((t) => ({ ...t, rotation: t.solutionRotation }));
+}
+
+export function getMedalForMoves(
+  moves: number,
+  par: number,
+  hintsUsed = 0
+): 'PAR' | 'SILVER' | 'SOLVED' {
+  if (hintsUsed > 0) {
+    return moves <= par + 2 ? 'SILVER' : 'SOLVED';
+  }
   if (moves <= par) return 'PAR';
   if (moves <= par + 2) return 'SILVER';
   return 'SOLVED';
 }
 
-export function buildSpoilerFreeShareGrid(
-  tiles: readonly TileSpec[],
-  energized: readonly boolean[],
-  size = GRID_SIZE
-): string {
-  const rows: string[] = [];
-  for (let r = 0; r < size; r++) {
-    let rowStr = '';
-    for (let c = 0; c < size; c++) {
-      const idx = r * size + c;
-      const t = tiles[idx];
-      if (!t) continue;
-      if (t.kind === 'source') rowStr += '🟠';
-      else if (t.kind === 'target') rowStr += '🟢';
-      else if (t.kind === 'block') rowStr += '⬛';
-      else if (t.relay) rowStr += energized[idx] ? '⚡' : '🟡';
-      else if (energized[idx]) rowStr += '🟧';
-      else rowStr += '⬜';
+export type ReplayVerification = {
+  solved: boolean;
+  moves: number;
+  rotatedTileCounts: number[];
+  efficiencySparkline: string;
+};
+
+export function replayAndVerifySolve(
+  puzzle: DailyPuzzle,
+  rotations: readonly number[]
+): ReplayVerification {
+  const n = puzzle.size * puzzle.size;
+  const tiles = puzzle.tiles.map((t) => ({ ...t }));
+  const rotatedTileCounts = Array.from({ length: n }, () => 0);
+  const stepMarks: string[] = [];
+
+  let prevEval = evaluateCircuit(tiles, puzzle.size);
+
+  for (const rawIdx of rotations) {
+    if (!Number.isInteger(rawIdx)) {
+      return { solved: false, moves: 0, rotatedTileCounts, efficiencySparkline: '' };
     }
-    rows.push(rowStr);
+    const isUndo = rawIdx < 0;
+    const tileIdx = isUndo ? -rawIdx - 1 : rawIdx;
+    if (tileIdx < 0 || tileIdx >= n) {
+      return { solved: false, moves: 0, rotatedTileCounts, efficiencySparkline: '' };
+    }
+    const tile = tiles[tileIdx];
+    if (!tile || tile.locked) continue;
+    const period = getRotationalPeriod(tile.kind);
+    if (period <= 1) continue;
+
+    const beforeDist = tile.inSolution
+      ? clicksToMatch(tile.kind, tile.rotation, tile.solutionRotation)
+      : 0;
+    tile.rotation = isUndo ? (tile.rotation + period - 1) % period : (tile.rotation + 1) % period;
+    const afterDist = tile.inSolution
+      ? clicksToMatch(tile.kind, tile.rotation, tile.solutionRotation)
+      : 0;
+    rotatedTileCounts[tileIdx] = (rotatedTileCounts[tileIdx] ?? 0) + 1;
+
+    const nextEval = evaluateCircuit(tiles, puzzle.size);
+    if (nextEval.solved) {
+      stepMarks.push('🟢');
+      prevEval = nextEval;
+      break;
+    } else if (nextEval.relaysEnergized > prevEval.relaysEnergized) {
+      stepMarks.push('⚡');
+    } else if (!isUndo && tile.inSolution && afterDist < beforeDist) {
+      stepMarks.push('🟧');
+    } else {
+      stepMarks.push('⬜');
+    }
+    prevEval = nextEval;
+  }
+
+  return {
+    solved: prevEval.solved,
+    moves: stepMarks.length,
+    rotatedTileCounts,
+    efficiencySparkline: buildSpoilerFreeSparkline(stepMarks),
+  };
+}
+
+/**
+ * Truly spoiler-free share card: encodes move-by-move signal efficiency
+ * WITHOUT leaking any spatial tile coordinates from the 5x5 solution route.
+ */
+export function buildSpoilerFreeSparkline(stepMarks: readonly string[]): string {
+  if (stepMarks.length === 0) return '🟢';
+  const rows: string[] = [];
+  const rowWidth = 10;
+  for (let i = 0; i < stepMarks.length; i += rowWidth) {
+    rows.push(stepMarks.slice(i, i + rowWidth).join(''));
   }
   return rows.join('\n');
+}
+
+export function computePercentileBeat(
+  histogram: Record<string, number>,
+  moves: number
+): number | null {
+  let total = 0;
+  let worse = 0;
+  for (const [k, count] of Object.entries(histogram)) {
+    const m = Number.parseInt(k, 10);
+    if (!Number.isFinite(m) || count <= 0) continue;
+    total += count;
+    if (m > moves) worse += count;
+  }
+  if (total <= 1) return null;
+  return Math.round((worse / (total - 1)) * 100);
 }
 
 export function formatRedditShareComment(params: {
@@ -510,9 +589,12 @@ export function formatRedditShareComment(params: {
   par: number;
   timeSec: number;
   streak: number;
-  shareGrid: string;
+  hintsUsed?: number;
+  sparkline: string;
+  percentileBeat?: number | null;
+  subredditName?: string;
 }): string {
-  const medal = getMedalForMoves(params.moves, params.par);
+  const medal = getMedalForMoves(params.moves, params.par, params.hintsUsed ?? 0);
   const badge =
     medal === 'PAR'
       ? '⚡ PAR CIRCUIT'
@@ -520,12 +602,19 @@ export function formatRedditShareComment(params: {
       ? '🟠 CLEAN ROUTE'
       : '🟢 CIRCUIT CLOSED';
   const streakPart = params.streak > 0 ? ` · 🔥 ${params.streak}-day streak` : '';
+  const pctPart =
+    params.percentileBeat !== null && params.percentileBeat !== undefined
+      ? ` · Beat ${params.percentileBeat}% of ${params.subredditName ? `r/${params.subredditName.replace(/^r\//, '')}` : 'operators'}`
+      : '';
+  const hintPart = (params.hintsUsed ?? 0) > 0 ? ` · ${params.hintsUsed} hint` : '';
   return [
     `**SWITCHBOARD #${params.puzzleNumber}** — *${params.boardTitle}*`,
-    `${badge} · **${params.moves}/${params.par} moves** · ${params.timeSec}s${streakPart}`,
+    `${badge} · **${params.moves}/${params.par} moves** · ${params.timeSec}s${hintPart}${streakPart}${pctPart}`,
     '',
     '```',
-    params.shareGrid,
+    params.sparkline,
     '```',
+    `*(🟧 = on-line · ⚡ = relay lock · ⬜ = off-line · 🟢 = circuit closed — zero board spoilers)*`,
+    `Can you solve **#${params.puzzleNumber}** in Par (${params.par}) or fewer?`,
   ].join('\n');
 }

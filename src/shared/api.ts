@@ -52,6 +52,8 @@ export type PlayerDailyRecord = {
   hintsUsed: number;
   medal: 'PAR' | 'SILVER' | 'SOLVED';
   sharedToComments: boolean;
+  efficiencySparkline?: string;
+  percentileBeat?: number | null;
 };
 
 export type SubredditDayStats = {
@@ -61,6 +63,7 @@ export type SubredditDayStats = {
   parSolves: number;
   avgMoves: number;
   hottestTileIndex: number | null;
+  moveHistogram: Record<string, number>;
 };
 
 export type CommunityBoardSummary = {
@@ -75,6 +78,7 @@ export type CommunityBoardSummary = {
 
 export type InitGameResponse = {
   username: string;
+  isGuest: boolean;
   subredditName: string;
   postId: string;
   todayKey: string;
@@ -91,12 +95,9 @@ export type InitGameResponse = {
 
 export type SubmitSolveRequest = {
   dateKey: string;
-  puzzleNumber: number;
-  moves: number;
+  rotations: number[];
   timeSec: number;
   hintsUsed: number;
-  par: number;
-  rotatedTileCounts: number[];
   customId?: string;
 };
 
@@ -108,17 +109,11 @@ export type SubmitSolveResponse = {
   totalSolved: number;
   stats: SubredditDayStats;
   leaderboard: LeaderboardEntry[];
+  alreadySolved?: boolean;
 };
 
 export type ShareScoreRequest = {
   dateKey: string;
-  puzzleNumber: number;
-  moves: number;
-  par: number;
-  timeSec: number;
-  streak: number;
-  shareGrid: string;
-  boardTitle: string;
 };
 
 export type ShareScoreResponse = {

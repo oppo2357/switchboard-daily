@@ -72,6 +72,7 @@ body {
     inset 0 1px 0 rgba(255, 255, 255, 0.95),
     0 0 0 1px rgba(217, 68, 30, 0.18),
     0 3px 10px -2px var(--signal-glow);
+  transition-delay: var(--wave-delay, 0ms);
 }
 
 .ceramic-tile-solved {
@@ -80,6 +81,13 @@ body {
     inset 0 1px 0 rgba(255, 255, 255, 0.95),
     0 0 0 1px rgba(13, 122, 95, 0.22),
     0 3px 12px -2px var(--emerald-glow);
+  animation: victorySurge 460ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation-delay: var(--wave-delay, 0ms);
+}
+
+.ceramic-tile-splash-wave {
+  animation: splashWave 1.8s ease-in-out infinite;
+  animation-delay: var(--wave-delay, 0ms);
 }
 
 .ceramic-tile-hint {
@@ -93,6 +101,16 @@ body {
   box-shadow: inset 0 2px 4px rgba(45, 36, 22, 0.12);
 }
 
+.chassis-victory-shake {
+  animation: boardPop 340ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.relay-energized-pop {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: relayPop 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 @keyframes hintPulse {
   0%,
   100% {
@@ -100,6 +118,64 @@ body {
   }
   50% {
     box-shadow: 0 0 0 6px rgba(217, 68, 30, 0);
+  }
+}
+
+@keyframes relayPop {
+  0% {
+    transform: scale(0.82);
+  }
+  55% {
+    transform: scale(1.16);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes victorySurge {
+  0% {
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(13, 122, 95, 0.55);
+  }
+  45% {
+    transform: scale(1.045);
+    box-shadow: 0 0 0 5px rgba(13, 122, 95, 0.25);
+  }
+  100% {
+    transform: scale(1);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.95),
+      0 0 0 1px rgba(13, 122, 95, 0.22),
+      0 3px 12px -2px var(--emerald-glow);
+  }
+}
+
+@keyframes boardPop {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  35% {
+    transform: translateY(-2px);
+  }
+  70% {
+    transform: translateY(1px);
+  }
+}
+
+@keyframes splashWave {
+  0%,
+  100% {
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.9),
+      0 0 0 1px rgba(217, 68, 30, 0.16);
+  }
+  40% {
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.98),
+      0 0 0 2px rgba(217, 68, 30, 0.45),
+      0 0 10px rgba(217, 68, 30, 0.32);
   }
 }
 
